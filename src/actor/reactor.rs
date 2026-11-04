@@ -85,7 +85,7 @@ use crate::actor::{self, menu_bar, stack_line};
 use crate::common::collections::{BTreeMap, HashMap, HashSet};
 use crate::common::config::Config;
 use crate::layout_engine::{self as layout, Direction, LayoutEngine, LayoutEvent, ResolvedWindow};
-use crate::model::RiftState;
+use crate::model::{HiddenWindowPlacement, RiftState};
 use crate::model::broadcast::{
     BroadcastEvent, BroadcastSender, protocol_window_id, protocol_workspace_id,
 };
@@ -1839,6 +1839,11 @@ impl Reactor {
             Event::WindowFrameChanged(wid, new_frame, last_seen, requested, mouse_state) => {
                 let mission_control_active = self.is_mission_control_active();
                 let mut effective_mouse_state = mouse_state;
+                if !requested.0 && !mission_control_active {
+                    self.release_hide_target_if_window_escaped(
+                        wid, new_frame, last_seen, mouse_state,
+                    );
+                }
                 if matches!(
                     window_workflow::classify_window_frame_change(
                         &mut self.state,
@@ -4575,6 +4580,39 @@ impl Reactor {
     fn hidden_assigned_space_for_window_id(&self, wid: WindowId) -> Option<SpaceId> {
         let window = self.state.windows.window(wid)?;
         self.hidden_assigned_space_for_frame(window.info.sys_id, &window.frame_monotonic)
+    }
+
+    /// A clamped hide keeps its target pending so layout does not rewrite it on every
+    /// pass. An app moving itself back on screen must release that target, otherwise
+    /// the move reads as an acknowledgement and the target suppresses the re-hide.
+    fn release_hide_target_if_window_escaped(
+        &self,
+        wid: WindowId,
+        new_frame: CGRect,
+        last_seen: Option<TransactionId>,
+        mouse_state: Option<MouseState>,
+    ) {
+        let Some(wsid) = self.state.windows.window(wid).and_then(|window| window.info.sys_id)
+        else {
+            return;
+        };
+        if self.transaction_manager.get_target_frame(wsid).is_none()
+            || last_seen.is_some_and(|seen| {
+                seen != self.transaction_manager.get_last_sent_txid(wsid)
+            })
+            || self.hidden_assigned_space_for_window_id(wid).is_none()
+        {
+            return;
+        }
+        let screens: Vec<_> = self.space_state.screens.iter().map(|screen| screen.frame).collect();
+        let visible = screens
+            .iter()
+            .any(|screen| !HiddenWindowPlacement::is_hidden(*screen, new_frame, &screens));
+        if visible
+            && mouse_state.or_else(crate::sys::event::get_mouse_state) != Some(MouseState::Down)
+        {
+            self.transaction_manager.clear_target_for_window(wsid);
+        }
     }
 
     fn assigned_space_for_window_id(&self, wid: WindowId) -> Option<SpaceId> {

@@ -3353,6 +3353,202 @@ fn topology_change_clears_stale_pending_hide_target_before_next_workspace_layout
     );
 }
 
+struct ClampedHide {
+    apps: Apps,
+    reactor: Reactor,
+    wid: WindowId,
+    wsid: WindowServerId,
+    txid: TransactionId,
+    hidden: CGRect,
+    clamped: CGRect,
+}
+
+/// Parks a window on an inactive workspace where macOS accepts an adjusted hide frame.
+fn clamped_hide() -> ClampedHide {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
+    let space = SpaceId::new(1);
+    let wid = WindowId::new(1, 1);
+
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    let _ = apps.requests();
+
+    let wsid = reactor.test_window_server_id(wid);
+    let workspaces = reactor.test_workspace_ids(space);
+    assert!(reactor.set_test_active_workspace(space, workspaces[1]));
+    assert!(reactor.assign_test_window_to_workspace(space, wid, workspaces[0]));
+
+    let gaps = reactor.config.settings.layout.gaps.clone();
+    let hidden = reactor
+        .layout_manager
+        .layout_engine
+        .calculate_layout_with_virtual_workspaces(
+            &reactor.state.windows,
+            space,
+            screen,
+            &gaps,
+            Default::default(),
+            |query_wid| {
+                reactor.state.windows.window(query_wid).map(|window| window.frame_monotonic)
+            },
+            &[screen],
+        )
+        .into_iter()
+        .find(|(layout_wid, _)| *layout_wid == wid)
+        .map(|(_, frame)| frame)
+        .expect("inactive-workspace window should be laid out to a hidden position");
+    let clamped = CGRect::new(
+        CGPoint::new(hidden.origin.x, hidden.origin.y - 41.0),
+        hidden.size,
+    );
+
+    let txid = reactor.transaction_manager.generate_next_txid(wsid);
+    reactor.transaction_manager.store_txid(wsid, txid, hidden);
+    reactor.handle_event(Event::WindowFrameChanged(
+        wid,
+        clamped,
+        Some(txid),
+        Requested(true),
+        Some(MouseState::Up),
+    ));
+    assert_eq!(reactor.transaction_manager.get_target_frame(wsid), Some(hidden));
+    let _ = apps.requests();
+
+    ClampedHide {
+        apps,
+        reactor,
+        wid,
+        wsid,
+        txid,
+        hidden,
+        clamped,
+    }
+}
+
+fn writes_frame(requests: &[Request], wid: WindowId, expected: CGRect) -> bool {
+    requests.iter().any(|request| {
+        matches!(request, Request::SetWindowFrames(frames, ..)
+            if frames.iter().any(|(id, frame)| *id == wid && frame.same_as(expected)))
+    })
+}
+
+#[test]
+fn window_escaping_clamped_hide_is_hidden_again() {
+    let ClampedHide {
+        mut apps,
+        mut reactor,
+        wid,
+        txid,
+        hidden,
+        ..
+    } = clamped_hide();
+    let escaped = CGRect::new(CGPoint::new(10.0, 48.0), hidden.size);
+
+    reactor.handle_event(Event::WindowFrameChanged(
+        wid,
+        escaped,
+        Some(txid),
+        Requested(false),
+        Some(MouseState::Up),
+    ));
+
+    let requests = apps.requests();
+    assert!(
+        writes_frame(&requests, wid, hidden),
+        "an inactive-workspace window that returns on screen must be hidden again: {requests:?}"
+    );
+}
+
+#[test]
+fn clamped_hide_is_not_rewritten_while_window_stays_parked() {
+    let ClampedHide {
+        mut apps,
+        mut reactor,
+        wid,
+        wsid,
+        txid,
+        hidden,
+        clamped,
+    } = clamped_hide();
+    let nudged = CGRect::new(
+        CGPoint::new(clamped.origin.x - 1.0, clamped.origin.y),
+        clamped.size,
+    );
+
+    reactor.handle_event(Event::WindowFrameChanged(
+        wid,
+        nudged,
+        Some(txid),
+        Requested(false),
+        Some(MouseState::Up),
+    ));
+    assert!(!reactor.update_layout_or_warn(false, true, None));
+
+    assert!(apps.requests().is_empty(), "a parked window must not be rewritten on layout");
+    assert_eq!(reactor.transaction_manager.get_target_frame(wsid), Some(hidden));
+}
+
+#[test]
+fn stale_or_dragged_frames_keep_clamped_hide_target() {
+    let ClampedHide {
+        mut reactor,
+        wid,
+        wsid,
+        txid,
+        hidden,
+        ..
+    } = clamped_hide();
+    let escaped = CGRect::new(CGPoint::new(10.0, 48.0), hidden.size);
+    let newer = reactor.transaction_manager.generate_next_txid(wsid);
+    reactor.transaction_manager.store_txid(wsid, newer, hidden);
+
+    reactor.release_hide_target_if_window_escaped(
+        wid,
+        escaped,
+        Some(txid),
+        Some(MouseState::Up),
+    );
+    assert_eq!(
+        reactor.transaction_manager.get_target_frame(wsid),
+        Some(hidden),
+        "a frame from a superseded transaction must not release the target"
+    );
+
+    reactor.release_hide_target_if_window_escaped(
+        wid,
+        escaped,
+        Some(newer),
+        Some(MouseState::Down),
+    );
+    assert_eq!(
+        reactor.transaction_manager.get_target_frame(wsid),
+        Some(hidden),
+        "a mouse-driven move must not release the target"
+    );
+}
+
+#[test]
+fn adjusted_frame_on_active_workspace_keeps_pending_target() {
+    let (mut reactor, wid, wsid, _space1, _space2, frame) = reactor_with_window_on_space1();
+    let target = CGRect::new(CGPoint::new(80.0, 40.0), frame.size);
+    let adjusted = CGRect::new(CGPoint::new(81.0, 40.0), frame.size);
+    let txid = reactor.transaction_manager.generate_next_txid(wsid);
+    reactor.transaction_manager.store_txid(wsid, txid, target);
+
+    let outcome = reactor
+        .dispatch_workflow(Event::WindowFrameChanged(
+            wid,
+            adjusted,
+            Some(txid),
+            Requested(false),
+            Some(MouseState::Up),
+        ))
+        .unwrap();
+
+    assert_eq!(reactor.transaction_manager.get_target_frame(wsid), Some(target));
+    assert_eq!(outcome.arrange.passes, 0);
+}
+
 #[test]
 fn refreshing_hidden_window_does_not_steal_focus_across_displays() {
     for mouse_focus in [true, false] {
